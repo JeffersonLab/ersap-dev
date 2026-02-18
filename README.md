@@ -8,7 +8,7 @@ The image bundles four pre-built binary distributions on top of Ubuntu 24.04:
 
 | Component | Role |
 |-----------|------|
-| **ERSAP** | Data Processing Environment — loads actor plugins and drives the processing pipeline |
+| **ERSAP** ([Java](https://github.com/JeffersonLab/ersap-java) / [C++](https://github.com/JeffersonLab/ersap-cpp)) | Data Processing Environment — loads actor plugins and drives the processing pipeline |
 | **CODA / ET** | JLab CEBAF Online Data Acquisition; provides the ET ring-buffer transport layer |
 | **ROOT** (CERN) | High-energy/nuclear physics data analysis framework |
 | **E2SAR** | Event-to-Segment Aggregation and Reassembly library for streaming data over high-speed networks |
