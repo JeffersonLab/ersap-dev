@@ -1,3 +1,32 @@
+## Overview
+
+`ersap-dev` is a Docker-based development environment for building and running
+[ERSAP](https://github.com/JeffersonLab/ersap-java) data-processing actors
+(C++ shared libraries) in the context of nuclear-physics data acquisition.
+
+The image bundles four pre-built binary distributions on top of Ubuntu 24.04:
+
+| Component | Role |
+|-----------|------|
+| **ERSAP** | Data Processing Environment — loads actor plugins and drives the processing pipeline |
+| **CODA / ET** | JLab CEBAF Online Data Acquisition; provides the ET ring-buffer transport layer |
+| **ROOT** (CERN) | High-energy/nuclear physics data analysis framework |
+| **E2SAR** | Event-to-Segment Aggregation and Reassembly library for streaming data over high-speed networks |
+
+Three image flavours are available (built from `Dockerfile.cli`):
+
+| Tag | Purpose |
+|-----|---------|
+| `slim` | Minimal runtime — no compiler toolchain |
+| `dev` | Adds gcc/g++, cmake, gdb for actor development |
+| `debug` | Extends `dev` with network tools (tcpdump, scapy, iproute2, …) |
+
+A non-root `ersap` user owns `${ERSAP_HOME}/lib` so that `make install` drops
+actor `.so` files directly into the path scanned by `c_dpe` — no container
+restart required.
+
+---
+
 #### Developer workflow
 
 ##### 1. Build the dev image (once)
