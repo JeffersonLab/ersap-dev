@@ -1,0 +1,406 @@
+# syntax=docker/dockerfile:1
+
+# ERSAP / CODA / ROOT binary distribution image with developer workflow support
+#
+# Multi-stage build targets:
+#
+#   base-runtime  – Minimal runtime deps (Java, E2SAR .deb, ROOT tarball)
+#   base-build    – Adds toolchain for compiling e2sar-utils from source
+#   compile       – Builds e2sar-utils (ersap-et-receiver, etc.)
+#   deploy        – Slim production image; non-root 'ersap' user; runtime only
+#   deploy-dev    – Extends deploy with C++ build toolchain for actor development
+#   deploy-debug  – Extends deploy-dev with network debugging utilities
+#
+# Build commands:
+#   Production:  docker build --target deploy      -t haidis-dp:slim  -f Dockerfile.cli .
+#   Dev:         docker build --target deploy-dev  -t haidis-dp:dev   -f Dockerfile.cli .
+#   Debug:       docker build --target deploy-debug -t haidis-dp:debug -f Dockerfile.cli .
+#   Build stage: docker build --target compile     -t haidis-dp:build -f Dockerfile.cli .
+#
+# Override user UID/GID at build time to match your host account (avoids
+# permission mismatches on bind-mounted volumes):
+#   docker build --target deploy-dev \
+#     --build-arg USER_UID=$(id -u) --build-arg USER_GID=$(id -g) \
+#     -t haidis-dp:dev -f Dockerfile.cli .
+#
+# ── Developer workflow ────────────────────────────────────────────────────────
+#
+# A) Start an interactive session with a host workspace mounted at /work:
+#
+#   docker run --rm -it \
+#     -v "$PWD":/work \
+#     haidis-dp:dev bash
+#
+# /work  = your source / build directory (mounted from the host)
+# ${ERSAP_HOME} = /opt/ersap  (image-owned; NOT shadowed by the -v mount)
+#
+# B) Build and install a C++ actor into ${ERSAP_HOME}/lib:
+#
+#   mkdir -p /work/build && cd /work/build
+#   cmake /work \
+#     -DCMAKE_INSTALL_PREFIX=${ERSAP_HOME} \
+#     -DCMAKE_PREFIX_PATH="${ERSAP_HOME};${CODA}/common;${ROOTSYS}" \
+#     -DPKG_CONFIG_PATH=${PKG_CONFIG_PATH}
+#   make -j$(nproc)
+#   make install
+#   # The installed libMyActor.so now lives in ${ERSAP_HOME}/lib and
+#   # is immediately visible to c_dpe via LD_LIBRARY_PATH.
+#
+# C) Run a minimal ERSAP processing session:
+#
+#   # Start ET system (terminal 1):
+#   et_start -f /tmp/et_sys -v -d -n 1000 -s 2097152 -p 23911
+#
+#   # Start ERSAP DPE with the newly installed actor (terminal 2):
+#   ${ERSAP_HOME}/bin/ersap-shell ${ERSAP_USER_DATA}/haidis.ersap
+#
+# D) Persistent installs across container runs:
+#   Option A – named volume mounted at ${ERSAP_HOME}/lib:
+#     docker run --rm -it -v ersap-lib:/opt/ersap/lib haidis-dp:dev bash
+#
+#   Option B – alternate prefix under /work; prepend to LD_LIBRARY_PATH:
+#     cmake /work -DCMAKE_INSTALL_PREFIX=/work/install ...
+#     make install
+#     export LD_LIBRARY_PATH=/work/install/lib:$LD_LIBRARY_PATH
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Build-time user/group configuration ──────────────────────────────────────
+ARG USER_UID=1000
+ARG USER_GID=1000
+
+# =============================================================================
+# Stage 'base-runtime': Minimal runtime dependencies
+# =============================================================================
+FROM ubuntu:24.04 AS base-runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV DISTRO=ubuntu24
+
+# ── Paths that are shared across all stages ───────────────────────────────────
+ENV E2SARINSTALL=/e2sar-install
+ENV E2SAR_VER=0.3.0
+ENV E2SAR_DEB=E2SAR-${E2SAR_VER}-main-ubuntu-24.04/e2sar_${E2SAR_VER}_amd64.deb
+ENV E2SAR_DEB_URL=https://github.com/JeffersonLab/E2SAR/releases/download/${E2SAR_DEB}
+
+ENV ROOT_INSTALL=/rootlib
+ENV ROOT_VER=6.36.06
+ENV ROOT_TAR=root_v${ROOT_VER}.Linux-ubuntu24.04-x86_64-gcc13.3.tar.gz
+ENV ROOT_URL=https://root.cern/download/${ROOT_TAR}
+
+# Base PATH/library path (augmented in later stages)
+ENV LD_LIBRARY_PATH=/usr/local/lib
+ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
+ENV PATH=/usr/local/bin:$PATH
+
+RUN mkdir ${E2SARINSTALL} && mkdir ${ROOT_INSTALL}
+
+# Runtime dependencies (libraries needed by ROOT, E2SAR, and ERSAP at runtime)
+RUN apt-get -yq update && \
+    apt-get -yq install --no-install-recommends \
+        ca-certificates \
+        openssl \
+        libre2-dev \
+        libtbb12 \
+        libvdt0.4 \
+        libgif7 \
+        libx11-6 \
+        libxext6 \
+        libxft2 \
+        libxpm4 \
+        openjdk-17-jre-headless \
+        libzmq5 && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+# Install E2SAR from pre-built .deb package
+RUN apt-get -yq update && \
+    apt-get -yq install --no-install-recommends wget && \
+    wget -q -O e2sar.deb ${E2SAR_DEB_URL} && \
+    dpkg -i ./e2sar.deb && \
+    rm e2sar.deb && \
+    apt-get -yq purge wget && \
+    apt-get -yq autoremove && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+# Install ROOT (pre-built binary distribution)
+RUN apt-get -yq update && \
+    apt-get -yq install --no-install-recommends wget && \
+    wget -q -O root.tar.gz ${ROOT_URL} && \
+    tar -zxf root.tar.gz -C ${ROOT_INSTALL} && \
+    rm root.tar.gz && \
+    apt-get -yq purge wget && \
+    apt-get -yq autoremove && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+# =============================================================================
+# Stage 'base-build': Adds build tools for compiling e2sar-utils from source
+# =============================================================================
+FROM base-runtime AS base-build
+
+# Build system and compilation dependencies
+RUN apt-get -yq update && \
+    apt-get -yq install \
+        python3-pip \
+        build-essential \
+        autoconf \
+        cmake \
+        libtool \
+        pkg-config \
+        libglib2.0-dev \
+        ninja-build \
+        libssl-dev \
+        libsystemd-dev \
+        protobuf-compiler \
+        gdb \
+        wget && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+# Python build tools (meson build system + pybind11 for optional bindings)
+RUN pip3 install --break-system-packages pybind11 meson
+
+# =============================================================================
+# Stage 'compile': Build e2sar-utils (ersap-et-receiver, etc.) from source
+# =============================================================================
+FROM base-build AS compile
+
+ENV SRC_DIR=/src
+# compile stage points CODA at the source tree copy
+ENV CODA=/src/coda
+WORKDIR $SRC_DIR
+
+# Copy source code
+COPY . /src/
+
+# Configure, build, and install to E2SARINSTALL prefix:
+# 1. Source ROOT environment (thisroot.sh sets ROOTSYS, PATH, LD_LIBRARY_PATH)
+# 2. Run meson setup with correct pkg-config / prefix
+# 3. Fix C++ standard flag conflict (ROOT uses a newer standard than c++11)
+# 4. Compile and install
+RUN cd ${ROOT_INSTALL}/root/bin && \
+    . ./thisroot.sh && \
+    cd ${SRC_DIR} && \
+    PATH=$HOME/.local/bin:/usr/local/bin:$PATH \
+    BOOST_ROOT=/usr/local/ \
+    LD_LIBRARY_PATH=${LD_LIBRARY_PATH} \
+    meson setup -Dpkg_config_path=${PKG_CONFIG_PATH} --prefix ${E2SARINSTALL} build && \
+    sed -i 's/-std=c++11//g' build/build.ninja && \
+    meson compile -C build -j 2 && \
+    meson install -C build
+
+# =============================================================================
+# Stage 'deploy': Slim production image
+#
+# Runtime layout (separated from the /work developer workspace so that a
+# `-v $PWD:/work` bind-mount does NOT shadow the packaged binaries):
+#
+#   /opt/ersap          – ERSAP binary distribution  (ERSAP_HOME)
+#   /opt/coda           – CODA binary distribution   (CODA)
+#   /rootlib/root       – ROOT binary distribution   (ROOTSYS)
+#   /e2sar-install      – E2SAR binaries / libs      (E2SARINSTALL)
+#   /work               – developer workspace mount point
+#   /work/ersap-data    – ERSAP user data / scripts  (ERSAP_USER_DATA)
+# =============================================================================
+FROM base-runtime AS deploy
+
+# ── Declare build args inside this stage (they do not inherit automatically) ─
+ARG USER_UID=1000
+ARG USER_GID=1000
+
+# ── Platform tag ─────────────────────────────────────────────────────────────
+ENV MACHINE=Linux-x86_64
+
+# ── Installation paths ────────────────────────────────────────────────────────
+# Placed under /opt/ so a -v $PWD:/work mount never shadows them.
+ENV ERSAP_HOME=/opt/ersap
+ENV CODA=/opt/coda
+ENV ERSAP_USER_DATA=/work/ersap-data
+
+# ── ROOT environment (mirrors what thisroot.sh exports) ─────────────────────
+ENV ROOTSYS=${ROOT_INSTALL}/root
+
+# ── Java home (stable symlink created below) ─────────────────────────────────
+RUN ln -sfn $(dirname $(dirname $(readlink -f $(which java)))) /usr/local/java-home
+ENV JAVA_HOME=/usr/local/java-home
+
+# ── PATH ─────────────────────────────────────────────────────────────────────
+ENV PATH=${JAVA_HOME}/bin:${E2SARINSTALL}/bin:${CODA}/${MACHINE}/bin:${CODA}/common/bin:${ERSAP_HOME}/bin:${ROOTSYS}/bin:/usr/local/bin:$PATH
+
+# ── LD_LIBRARY_PATH ───────────────────────────────────────────────────────────
+# Order matters: ERSAP actor plugins first, then CODA ET, ROOT, system libs.
+# ${ERSAP_HOME}/lib is listed explicitly so c_dpe and the ERSAP DL loader
+# find user-installed actor .so files without any extra configuration.
+ENV LD_LIBRARY_PATH=${ERSAP_HOME}/lib:${CODA}/${MACHINE}/lib:${ROOTSYS}/lib:/usr/local/lib
+
+# ── PKG_CONFIG_PATH ───────────────────────────────────────────────────────────
+ENV PKG_CONFIG_PATH=${ERSAP_HOME}/lib/pkgconfig:${ROOTSYS}/lib/pkgconfig:/usr/local/lib/pkgconfig
+
+# ── PYTHONPATH (ROOT Python bindings) ────────────────────────────────────────
+ENV PYTHONPATH=${ROOTSYS}/lib
+
+# ROOT's cling C++ interpreter needs libstdc++ headers at runtime.
+# Install here (not in base-runtime) to avoid conflicts with base-build.
+RUN apt-get -yq update && \
+    apt-get -yq install --no-install-recommends \
+        libstdc++-13-dev && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+# ── Copy compiled e2sar-utils artifacts from the compile stage ───────────────
+COPY --from=compile ${E2SARINSTALL} ${E2SARINSTALL}
+
+# ── Copy packaged binary distributions ───────────────────────────────────────
+# Explicit sub-directory copies keep /work free for the developer workspace.
+COPY ersap      ${ERSAP_HOME}
+COPY coda       ${CODA}
+COPY ersap-data /work/ersap-data
+COPY env.sh     /opt/env.sh
+
+# ── Fix hardcoded prefix in pkg-config files ─────────────────────────────────
+# The .pc files shipped with the ERSAP binary distribution reference the
+# original build machine's absolute path.  Patch them to the image path.
+RUN sed -i "s|^prefix=.*|prefix=${ERSAP_HOME}|" \
+        ${ERSAP_HOME}/lib/pkgconfig/ersap.pc 2>/dev/null || true && \
+    sed -i "s|^prefix=.*|prefix=${ERSAP_HOME}|" \
+        ${ERSAP_HOME}/lib/pkgconfig/xmsg.pc  2>/dev/null || true
+
+# ── Create non-root 'ersap' user ──────────────────────────────────────────────
+# Override UID/GID at build time to match your host account:
+#   docker build --build-arg USER_UID=$(id -u) --build-arg USER_GID=$(id -g) ...
+RUN groupadd -g ${USER_GID} ersap 2>/dev/null || true && \
+    useradd  -u ${USER_UID} -g ${USER_GID} \
+             -m -d /home/ersap -s /bin/bash ersap 2>/dev/null || true
+
+# ── Make ${ERSAP_HOME}/lib writable by the ersap user ────────────────────────
+# 'make install' (or cmake --install) targeting ${ERSAP_HOME} drops actor
+# .so files here, and the ERSAP runtime loads them immediately via
+# LD_LIBRARY_PATH without requiring a container restart.
+RUN chown -R ${USER_UID}:${USER_GID} ${ERSAP_HOME}/lib && \
+    chmod  -R g+w                     ${ERSAP_HOME}/lib
+
+# ── Developer workspace owned by ersap ───────────────────────────────────────
+RUN mkdir -p /work && \
+    chown -R ${USER_UID}:${USER_GID} /work
+
+# ── /etc/profile.d/ersap.sh ──────────────────────────────────────────────────
+# Sourced automatically by interactive login shells.  The entrypoint also
+# sources it for non-login shells so the environment is consistent everywhere.
+RUN cat > /etc/profile.d/ersap.sh << 'PROFILE'
+# ERSAP / CODA / ROOT / E2SAR runtime environment
+# This file is sourced by login shells and by the container entrypoint.
+
+export MACHINE="${MACHINE:-Linux-x86_64}"
+export ERSAP_HOME="${ERSAP_HOME:-/opt/ersap}"
+export CODA="${CODA:-/opt/coda}"
+export ROOTSYS="${ROOTSYS:-/rootlib/root}"
+export JAVA_HOME="${JAVA_HOME:-/usr/local/java-home}"
+export ERSAP_USER_DATA="${ERSAP_USER_DATA:-/work/ersap-data}"
+export E2SARINSTALL="${E2SARINSTALL:-/e2sar-install}"
+
+export PATH="${JAVA_HOME}/bin:${E2SARINSTALL}/bin:${CODA}/${MACHINE}/bin:${CODA}/common/bin:${ERSAP_HOME}/bin:${ROOTSYS}/bin:/usr/local/bin:${PATH}"
+export LD_LIBRARY_PATH="${ERSAP_HOME}/lib:${CODA}/${MACHINE}/lib:${ROOTSYS}/lib:/usr/local/lib"
+export PKG_CONFIG_PATH="${ERSAP_HOME}/lib/pkgconfig:${ROOTSYS}/lib/pkgconfig:/usr/local/lib/pkgconfig"
+export PYTHONPATH="${ROOTSYS}/lib${PYTHONPATH:+:${PYTHONPATH}}"
+PROFILE
+
+# ── Entrypoint ────────────────────────────────────────────────────────────────
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+# ── Sanity check: verify key shared libraries resolve at build time ───────────
+# Failures in CODA ET are hard errors; actor plugin warnings are soft
+# (libersap.so / libxmsg.so may ship separately from the binary distribution).
+# Written in POSIX sh (dash on Ubuntu) – no bash-specific syntax.
+RUN <<'SANITY'
+set -eu
+echo "=== Sanity check: shared library resolution ==="
+
+# CODA ET library – all dependencies must be satisfied.
+if ldd "${CODA}/${MACHINE}/lib/libet.so" 2>&1 | grep -q "not found"; then
+    echo "ERROR: libet.so has unresolved dependencies:"
+    ldd "${CODA}/${MACHINE}/lib/libet.so" 2>&1 | grep "not found"
+    exit 1
+fi
+echo "OK  ${CODA}/${MACHINE}/lib/libet.so"
+
+# ERSAP actor plugins – warn only; framework .so files may ship separately.
+for lib in "${ERSAP_HOME}/lib"/lib*.so.1; do
+    if [ -f "$lib" ]; then
+        missing=$(ldd "$lib" 2>&1 | grep "not found" || true)
+        if [ -n "$missing" ]; then
+            echo "WARN $lib: $missing"
+        else
+            echo "OK  $lib"
+        fi
+    fi
+done
+
+echo "=== Sanity check complete ==="
+SANITY
+
+# ── Switch to non-root user ───────────────────────────────────────────────────
+USER ersap
+WORKDIR /work
+
+EXPOSE 23911
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["/bin/bash"]
+
+# =============================================================================
+# Stage 'deploy-dev': Slim image + C++ build toolchain
+#
+# Use this image for interactive actor development:
+#   docker build --target deploy-dev -t haidis-dp:dev -f Dockerfile.cli .
+#   docker run  --rm -it -v "$PWD":/work haidis-dp:dev bash
+#
+# Inside the container you have access to:
+#   - gcc/g++/make, cmake, pkg-config
+#   - ERSAP headers at ${ERSAP_HOME}/include
+#   - CODA ET headers at ${CODA}/common/include
+#   - ROOT headers at ${ROOTSYS}/include
+#   - Pre-patched pkg-config files for ersap, xmsg, ROOT
+# =============================================================================
+FROM deploy AS deploy-dev
+
+USER root
+
+RUN apt-get -yq update && \
+    apt-get -yq install --no-install-recommends \
+        build-essential \
+        cmake \
+        pkg-config \
+        git \
+        gdb && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+USER ersap
+
+# =============================================================================
+# Stage 'deploy-debug': Extends deploy-dev with network debugging utilities
+#
+# Build: docker build --target deploy-debug -t haidis-dp:debug -f Dockerfile.cli .
+# =============================================================================
+FROM deploy-dev AS deploy-debug
+
+USER root
+
+RUN apt-get -yq update && \
+    apt-get -yq install --no-install-recommends \
+        netcat-traditional \
+        net-tools \
+        bc \
+        ethtool \
+        iproute2 \
+        iputils-ping \
+        nano \
+        tcpdump \
+        python3-pip && \
+    pip3 install --break-system-packages scapy && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+USER ersap
