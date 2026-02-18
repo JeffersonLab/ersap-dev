@@ -144,14 +144,12 @@ FROM base-runtime AS base-build
 # Build system and compilation dependencies
 RUN apt-get -yq update && \
     apt-get -yq install \
-        python3-pip \
         build-essential \
         autoconf \
         cmake \
         libtool \
         pkg-config \
         libglib2.0-dev \
-        ninja-build \
         libssl-dev \
         libsystemd-dev \
         protobuf-compiler \
@@ -159,9 +157,6 @@ RUN apt-get -yq update && \
         wget && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
-
-# Python build tools (meson build system + pybind11 for optional bindings)
-RUN pip3 install --break-system-packages pybind11 meson
 
 # =============================================================================
 # Stage 'compile': Build e2sar-utils (ersap-et-receiver, etc.) from source
@@ -176,21 +171,7 @@ WORKDIR $SRC_DIR
 # Copy source code
 COPY . /src/
 
-# Configure, build, and install to E2SARINSTALL prefix:
-# 1. Source ROOT environment (thisroot.sh sets ROOTSYS, PATH, LD_LIBRARY_PATH)
-# 2. Run meson setup with correct pkg-config / prefix
-# 3. Fix C++ standard flag conflict (ROOT uses a newer standard than c++11)
-# 4. Compile and install
-RUN cd ${ROOT_INSTALL}/root/bin && \
-    . ./thisroot.sh && \
-    cd ${SRC_DIR} && \
-    PATH=$HOME/.local/bin:/usr/local/bin:$PATH \
-    BOOST_ROOT=/usr/local/ \
-    LD_LIBRARY_PATH=${LD_LIBRARY_PATH} \
-    meson setup -Dpkg_config_path=${PKG_CONFIG_PATH} --prefix ${E2SARINSTALL} build && \
-    sed -i 's/-std=c++11//g' build/build.ninja && \
-    meson compile -C build -j 2 && \
-    meson install -C build
+# (build step removed — meson support dropped)
 
 # =============================================================================
 # Stage 'deploy': Slim production image
